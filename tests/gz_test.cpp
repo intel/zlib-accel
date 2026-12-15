@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -2980,4 +2981,96 @@ TEST_F(GzipFileTest, GzsetparamsLatchesAFailedFlush) {
   gzclose_w(fp);
   DestroyBlock(input);
   remove(filename);
+}
+
+// gzclose() records the file position before zlib's own close and truncates the
+// file back to it afterwards, to drop the bytes that close appends. A file
+// position is an off_t. Held in an int it wraps for any offset of 2 GiB or more
+// and the truncate then goes wrong in one of two ways:
+//   * positions from 2 GiB up to 4 GiB (and 6 GiB to 8 GiB, ...) wrap negative,
+//     truncate() fails with EINVAL and gzclose() reports an error although the
+//     whole member was written;
+//   * positions from 4 GiB up to 6 GiB (and 8 GiB to 10 GiB, ...) wrap to a small
+//     positive number, truncate() succeeds and silently cuts the file to that
+//     size, so a backup that reports success cannot be decompressed.
+// A real file of that size would take gigabytes of output to reach, so seek the
+// descriptor to the offset first: the file stays sparse and costs no disk. The
+// shim writes its gzip member at the descriptor's current position, so the
+// member lands at `offset`, which is the position gzclose() sees afterwards.
+TEST_F(GzipFileTest, GzcloseKeepsMemberWrittenPast2GiB) {
+#if defined(USE_IGZIP) || defined(USE_QAT) || defined(USE_IAA)
+#if defined(USE_IGZIP)
+  SetCompressPath(IGZIP, false, false, false);
+#elif defined(USE_QAT)
+  SetCompressPath(QAT, false, false, false);
+#else
+  SetCompressPath(IAA, false, false, false);
+#endif
+  const char* filename = "file.gz";
+  const size_t kPayload = 256 << 10;
+  char* input = GenerateSeededCompressibleBlock(kPayload, /*seed=*/0x11e3);
+
+  const uint64_t kGiB = uint64_t{1} << 30;
+  // 1 GiB is a control that an int holds fine. 2 GiB is the first offset that
+  // wraps negative, 3 GiB is negative, 4.5 GiB wraps to a positive 0.5 GiB and
+  // 6.5 GiB is negative again.
+  const uint64_t offsets[] = {kGiB, 2 * kGiB, 3 * kGiB, 4 * kGiB + kGiB / 2,
+                              6 * kGiB + kGiB / 2};
+  // Each offset is checked on its own: an ASSERT_* only leaves this lambda, so a
+  // regression is reported for every offset it breaks instead of stopping at the
+  // first.
+  auto check_offset = [&](uint64_t offset) {
+    SCOPED_TRACE("offset " + std::to_string(offset));
+    remove(filename);
+    int fd = open(filename, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    if (lseek(fd, static_cast<off_t>(offset), SEEK_SET) !=
+        static_cast<off_t>(offset)) {
+      close(fd);
+      remove(filename);
+      GTEST_SKIP() << "cannot seek to " << offset << ": no large-file support";
+    }
+
+    gzFile fp = gzdopen(fd, "wb");
+    ASSERT_NE(fp, nullptr);
+    ASSERT_EQ(gzwrite(fp, input, static_cast<unsigned>(kPayload)),
+              static_cast<int>(kPayload));
+    EXPECT_EQ(gzclose(fp), Z_OK);
+
+    struct stat st;
+    ASSERT_EQ(stat(filename, &st), 0);
+    // Truncated to a smaller size, or not written at all.
+    ASSERT_GT(static_cast<uint64_t>(st.st_size), offset);
+    const uint64_t member = static_cast<uint64_t>(st.st_size) - offset;
+    EXPECT_LT(member, kPayload);  // the payload is compressible
+
+    // The member is complete: it starts with the gzip magic at `offset` and its
+    // trailer, CRC-32 then the input length modulo 2^32, is the last 8 bytes.
+    int rfd = open(filename, O_RDONLY);
+    ASSERT_GE(rfd, 0);
+    unsigned char magic[2] = {0, 0};
+    unsigned char trailer[8] = {0};
+    EXPECT_EQ(pread(rfd, magic, sizeof(magic), static_cast<off_t>(offset)),
+              static_cast<ssize_t>(sizeof(magic)));
+    EXPECT_EQ(pread(rfd, trailer, sizeof(trailer),
+                    static_cast<off_t>(st.st_size) - 8),
+              static_cast<ssize_t>(sizeof(trailer)));
+    close(rfd);
+    EXPECT_EQ(magic[0], 0x1f);
+    EXPECT_EQ(magic[1], 0x8b);
+    const uint32_t isize = static_cast<uint32_t>(trailer[4]) |
+                           static_cast<uint32_t>(trailer[5]) << 8 |
+                           static_cast<uint32_t>(trailer[6]) << 16 |
+                           static_cast<uint32_t>(trailer[7]) << 24;
+    EXPECT_EQ(isize, static_cast<uint32_t>(kPayload));
+    remove(filename);
+  };
+  for (uint64_t offset : offsets) {
+    check_offset(offset);
+  }
+  DestroyBlock(input);
+#else
+  GTEST_SKIP() << "no accelerator backend is built in: gzclose() takes the zlib "
+                  "path, which does not truncate";
+#endif
 }
