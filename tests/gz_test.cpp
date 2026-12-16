@@ -2990,9 +2990,9 @@ TEST_F(GzipFileTest, GzsetparamsLatchesAFailedFlush) {
 //   * positions from 2 GiB up to 4 GiB (and 6 GiB to 8 GiB, ...) wrap negative,
 //     truncate() fails with EINVAL and gzclose() reports an error although the
 //     whole member was written;
-//   * positions from 4 GiB up to 6 GiB (and 8 GiB to 10 GiB, ...) wrap to a small
-//     positive number, truncate() succeeds and silently cuts the file to that
-//     size, so a backup that reports success cannot be decompressed.
+//   * positions from 4 GiB up to 6 GiB (and 8 GiB to 10 GiB, ...) wrap to a
+//     small positive number, truncate() succeeds and silently cuts the file
+//     to that size, so a backup that reports success cannot be decompressed.
 // A real file of that size would take gigabytes of output to reach, so seek the
 // descriptor to the offset first: the file stays sparse and costs no disk. The
 // shim writes its gzip member at the descriptor's current position, so the
@@ -3016,9 +3016,9 @@ TEST_F(GzipFileTest, GzcloseKeepsMemberWrittenPast2GiB) {
   // 6.5 GiB is negative again.
   const uint64_t offsets[] = {kGiB, 2 * kGiB, 3 * kGiB, 4 * kGiB + kGiB / 2,
                               6 * kGiB + kGiB / 2};
-  // Each offset is checked on its own: an ASSERT_* only leaves this lambda, so a
-  // regression is reported for every offset it breaks instead of stopping at the
-  // first.
+  // Each offset is checked on its own: an ASSERT_* only leaves this lambda, so
+  // a regression is reported for every offset it breaks instead of stopping at
+  // the first.
   auto check_offset = [&](uint64_t offset) {
     SCOPED_TRACE("offset " + std::to_string(offset));
     remove(filename);
@@ -3070,7 +3070,8 @@ TEST_F(GzipFileTest, GzcloseKeepsMemberWrittenPast2GiB) {
   }
   DestroyBlock(input);
 #else
-  GTEST_SKIP() << "no accelerator backend is built in: gzclose() takes the zlib "
-                  "path, which does not truncate";
+  GTEST_SKIP()
+      << "no accelerator backend is built in: gzclose() takes the zlib "
+         "path, which does not truncate";
 #endif
 }
